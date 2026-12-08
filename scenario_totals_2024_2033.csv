@@ -1,0 +1,13 @@
+analysis,scenario,outcome,total_2024_2033,comparator_total,difference
+Birth-dose vaccination,Status quo,HBV excess deaths,11966.879458319512,11966.879458319512,0
+Birth-dose vaccination,Status quo,Coinfection excess deaths,240.50607346369486,240.50607346369486,0
+Birth-dose vaccination,−10 percentage points,HBV excess deaths,11968.581045662308,11966.879458319512,1.701587342795392
+Birth-dose vaccination,−10 percentage points,Coinfection excess deaths,240.5061274830032,240.50607346369486,5.401930835091662e-5
+Birth-dose vaccination,−25 percentage points,HBV excess deaths,11971.136114814075,11966.879458319512,4.256656494562776
+Birth-dose vaccination,−25 percentage points,Coinfection excess deaths,240.5062085698454,240.50607346369486,1.3510615053746733e-4
+Bepirovirsen,No bepirovirsen,HBV excess deaths,11966.879458319512,11966.879458319512,0
+Bepirovirsen,No bepirovirsen,Coinfection excess deaths,240.50607346369486,240.50607346369486,0
+Bepirovirsen,e × u = 0.10 / year,HBV excess deaths,11452.773117834065,11966.879458319512,-514.1063404854467
+Bepirovirsen,e × u = 0.10 / year,Coinfection excess deaths,240.48594446425113,240.50607346369486,-0.02012899944372748
+Bepirovirsen,e × u = 0.30 / year,HBV excess deaths,10653.91365997955,11966.879458319512,-1312.965798339963
+Bepirovirsen,e × u = 0.30 / year,Coinfection excess deaths,240.45332875568033,240.50607346369486,-0.05274470801452935

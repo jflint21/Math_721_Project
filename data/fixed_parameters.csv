@@ -1,0 +1,31 @@
+parameter,value,unit,status,source,note
+beta_D,0.33,year^-1,scenario proxy,Aldila 2026 Table 2,Density-dependent 0.33/10000 multiplied by 10000 reference population; not calibrated to the target population.
+eta_C,0.2,dimensionless,placeholder,"Modeling assumption, not a published estimate",Illustrative chronic-to-acute infectiousness ratio; vary in sensitivity analysis.
+eta_T,0.02,dimensionless,placeholder,"Modeling assumption, not a published estimate",Assume treated infectiousness is 10% of untreated chronic infectiousness; no incremental effect while on bepirovirsen.
+eta_B,0.02,dimensionless,placeholder,"Modeling assumption, not a published estimate",Assume treated infectiousness is 10% of untreated chronic infectiousness; no incremental effect while on bepirovirsen.
+eta_D,0.2,dimensionless,HBV analog,"Modeling assumption, not a published estimate",Set HBV infectiousness of coinfected individuals equal to eta_C.
+sigma_C,1,dimensionless,normalization,"Modeling assumption, not a published estimate",Reference normalization for beta_D.
+sigma_T,1,dimensionless,neutral scenario assumption,"Modeling assumption, not a published estimate",No differential HDV susceptibility relative to untreated chronic HBV; no empirical estimate.
+sigma_B,1,dimensionless,neutral scenario assumption,"Modeling assumption, not a published estimate",No differential HDV susceptibility relative to untreated chronic HBV; no empirical estimate.
+eps_V,0.8,dimensionless,structural proxy,Aldila 2026 Table 2,Leaky efficacy mapped to all-or-nothing protection; not a direct estimate of the latter.
+gamma_c,2,year^-1,duration proxy,Boivin-Champeaux 2025 section 2.3,Assume a six-month mean residence time for both ages; literature duration threshold is not an estimated mean.
+gamma_a,2,year^-1,duration proxy,Boivin-Champeaux 2025 section 2.3,Assume a six-month mean residence time for both ages; literature duration threshold is not an estimated mean.
+p_c,0.3,dimensionless,placeholder,Boivin-Champeaux 2025 section 2.3,"Illustrative aggregate for children, not extracted; the cited review does not give a pooled 0-19 estimate. Perinatal and later childhood risks cannot be separated in this model."
+p_a,0.05,dimensionless,literature anchor,Boivin-Champeaux 2025 section 2.3,Approximate adult chronic progression risk.
+tau_c,0.05,year^-1,placeholder,"Modeling assumption, not a published estimate","Illustrative annual treatment hazard among untreated chronic HBV, not measured uptake."
+tau_a,0.05,year^-1,placeholder,"Modeling assumption, not a published estimate","Illustrative annual treatment hazard among untreated chronic HBV, not measured uptake."
+omega,0,year^-1,scenario assumption,Hou 2026 Methods and Figure 2,Durable-cure base case; week-72 endpoint does not identify a long-term relapse hazard.
+xi,0,year^-1,scenario assumption,Aldila 2026 model assumption A6,No chronic HDV clearance baseline; acute HBV recovery is not a comparable transition.
+kappa_B,2.1666666666666665,year^-1,trial-derived proxy,Hou 2026 Methods and Figure 2,Inverse of 24-week mean active-course duration; exponential approximation.
+q_B,0.19098360655737706,dimensionless,trial-derived proxy,Hou 2026 Methods and Figure 2,Pooled week-72 functional cure proportion used as course-exit probability; ignores assessment lag.
+mu,0.014012471099278358,year^-1,demographic proxy,Aldila 2026 Table 2,"Published assumed inverse life expectancy, not a target-population estimate."
+delta_A,0,year^-1,placeholder,"Modeling assumption, not a published estimate",No separately modeled acute excess mortality in baseline.
+delta_C,0.002,year^-1,compartment proxy,Aldila 2026 Table 2,Published HBV hazard mapped onto untreated chronic HBV.
+delta_T,0.002,year^-1,HBV analog,"Modeling assumption, not a published estimate",Use same excess mortality as untreated chronic HBV absent matched estimates; no added treatment-specific mortality.
+delta_B,0.002,year^-1,HBV analog,"Modeling assumption, not a published estimate",Use same excess mortality as untreated chronic HBV absent matched estimates; no added treatment-specific mortality.
+delta_D,0.002,year^-1,HBV analog,"Modeling assumption, not a published estimate",Use chronic HBV excess mortality as requested neutral analog; does not encode added HDV severity.
+qperi_C,0.186,dimensionless,historical cohort proxy,Nayak 1987 Table III,Infant HBsAg positivity by roughly six months in carrier mothers; use as pooled proxy; copy C to A and D absent matching strata. Not birth-time transmission or US estimate.
+qperi_A,0.186,dimensionless,historical cohort proxy,Nayak 1987 Table III,Infant HBsAg positivity by roughly six months in carrier mothers; use as pooled proxy; copy C to A and D absent matching strata. Not birth-time transmission or US estimate.
+qperi_D,0.186,dimensionless,historical cohort proxy,Nayak 1987 Table III,Infant HBsAg positivity by roughly six months in carrier mothers; use as pooled proxy; copy C to A and D absent matching strata. Not birth-time transmission or US estimate.
+qperi_T,0.0186,dimensionless,placeholder,"Modeling assumption, not a published estimate",Assume 10% of untreated chronic perinatal risk on therapy; not measured by the trial or cohort.
+qperi_B,0.0186,dimensionless,placeholder,"Modeling assumption, not a published estimate",Assume 10% of untreated chronic perinatal risk on therapy; not measured by the trial or cohort.
