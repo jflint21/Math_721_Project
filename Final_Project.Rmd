@@ -353,6 +353,20 @@ run_analysis <- function(dat, inputs, p, x0, beta_bounds,
 ## Fit 
 
 ```{r}
+fit <- res$fit_full  # Use res$fit_train to reproduce the training-fit plot.
+
+plot(
+  fit$profile, type = "b", log = "x",
+  xlab = expression(beta[B] ~ "(per year)"),
+  ylab = "Mean squared log error"
+)
+abline(v = fit$beta_B, col = "red", lty = 2)
+
+fit$beta_B
+```
+
+
+```{r}
 # Fixed-parameter CSV columns: parameter,value
 # Use names in required_p, including externally calibrated beta_D.
 pt <- read.csv(file.path("data", "fixed_parameters.csv"))
@@ -391,8 +405,6 @@ res <- run_analysis(
   ascertainment = 1  # Only if the data already estimate target infections.
 )
 
-library(tidyverse)
-library(patchwork)
 
 # Run after res <- run_analysis(...).
 future_inputs <- res$future_inputs
