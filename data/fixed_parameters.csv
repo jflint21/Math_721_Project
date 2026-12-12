@@ -18,7 +18,7 @@ omega,0,year^-1,scenario assumption,Hou 2026 Methods and Figure 2,Durable-cure b
 xi,0,year^-1,scenario assumption,Aldila 2026 model assumption A6,No chronic HDV clearance baseline; acute HBV recovery is not a comparable transition.
 kappa_B,2.1666666666666665,year^-1,trial-derived proxy,Hou 2026 Methods and Figure 2,Inverse of 24-week mean active-course duration; exponential approximation.
 q_B,0.19098360655737706,dimensionless,trial-derived proxy,Hou 2026 Methods and Figure 2,Pooled week-72 functional cure proportion used as course-exit probability; ignores assessment lag.
-mu,1/79,year^-1,demographic proxy,Aldila 2026 Table 2,"Published assumed inverse life expectancy, not a target-population estimate."
+mu,0.01265822784,year^-1,demographic proxy,Aldila 2026 Table 2,"Published assumed inverse life expectancy, not a target-population estimate."
 delta_A,0,year^-1,placeholder,"Modeling assumption, not a published estimate",No separately modeled acute excess mortality in baseline.
 delta_C,0.002,year^-1,compartment proxy,Aldila 2026 Table 2,Published HBV hazard mapped onto untreated chronic HBV.
 delta_T,0.002,year^-1,HBV analog,"Modeling assumption, not a published estimate",Use same excess mortality as untreated chronic HBV absent matched estimates; no added treatment-specific mortality.

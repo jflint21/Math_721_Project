@@ -180,47 +180,158 @@ rates17 <- function(x, p, a, beta_B) {
   )
 }
 
-simulate17 <- function(x0, p, inputs, beta_B, rtol = 1e-8, atol = 1e-7) {
+simulate17 <- function(x0, p, inputs, beta_B,
+                       rtol = 1e-8, atol = 1e-7, h = 0.01) {
   x <- x0[states]
-  if (any(!is.finite(x)) || any(x < 0)) stop("Invalid initial state.")
+  if (any(!is.finite(x)) || any(x < 0)) {
+    stop("Invalid initial state.")
+  }
+  if (nrow(inputs) < 1L) stop("Supply at least one year of inputs.")
+  if (length(h) != 1L || !is.finite(h) || h <= 0 || h > 1) {
+    stop("h must be a finite step size in (0, 1] years.")
+  }
+  n_steps <- round(1 / h)
+  if (!is.finite(n_steps) || abs(n_steps * h - 1) > 1e-12) {
+    stop("h must divide one year exactly, e.g. 0.01 or 0.005.")
+  }
+  h <- 1 / n_steps
+
+  idx <- setNames(seq_along(states), states)
+  adult_idx <- unname(idx[adult])
+  maternal_idx <- unname(idx[c("A_a", "C_a", "T_a", "D_a", "B_a")])
+  maternal_q <- unname(p[paste0("qperi_", c("A", "C", "T", "D", "B"))])
+  I17 <- diag(length(states))
+
+  # Each row represents one transfer or death. An NA destination is a sink.
+  # event labels identify the flows counted in the original R output.
+  make_flows <- function(a) {
+    flow <- function(from, to, rate, event = NA_character_, kind = "fixed") {
+      data.frame(
+        from = unname(idx[from]),
+        to = unname(idx[to]),
+        rate = unname(rate),
+        event = event,
+        kind = kind,
+        stringsAsFactors = FALSE
+      )
+    }
+
+    by_age <- lapply(c("c", "a"), function(i) {
+      id <- function(s) paste0(s, "_", i)
+      g <- p[[id("gamma")]]
+      pc <- p[[id("p")]]
+      rbind(
+        flow(id("S"), id("A"), 1, id("HBV_horizontal"), "HBV"),
+        flow(id("S"), id("V"), p[["eps_V"]] * a[[id("nu")]]),
+        flow(id("A"), id("C"), pc * g, id("HBV_chronic")),
+        flow(id("A"), id("R"), (1 - pc) * g),
+        flow(id("C"), id("T"), p[[id("tau")]],
+             id("conventional_starts")),
+        flow(id("F"), id("C"), p[["omega"]]),
+        flow(id("C"), id("D"), p[["sigma_C"]],
+             id("HDV_superinfection"), "HDV"),
+        flow(id("T"), id("D"), p[["sigma_T"]],
+             id("HDV_superinfection"), "HDV"),
+        flow(id("D"), id("T"), p[["xi"]]),
+        flow(id("A"), NA_character_, p[["delta_A"]],
+             id("HBV_excess_deaths")),
+        flow(id("C"), NA_character_, p[["delta_C"]],
+             id("HBV_excess_deaths")),
+        flow(id("T"), NA_character_, p[["delta_T"]],
+             id("HBV_excess_deaths")),
+        flow(id("D"), NA_character_, p[["delta_D"]],
+             id("coinfected_excess_deaths"))
+      )
+    })
+
+    rbind(
+      do.call(rbind, by_age),
+      flow("T_a", "B_a", a$e * a$u, "bepi_starts"),
+      flow("B_a", "F_a", p[["q_B"]] * p[["kappa_B"]], "bepi_cures"),
+      flow("B_a", "T_a", (1 - p[["q_B"]]) * p[["kappa_B"]]),
+      flow("B_a", "D_a", p[["sigma_B"]], "HDV_superinfection_a", "HDV"),
+      flow("B_a", NA_character_, p[["delta_B"]], "HBV_excess_deaths_a"),
+      flow(child, sub("_c$", "_a", child), a$alpha),
+      flow(states, NA_character_, p[["mu"]])
+    )
+  }
+
   annual <- boundary <- vector("list", nrow(inputs))
 
   for (k in seq_len(nrow(inputs))) {
     a <- as.list(inputs[k, ])
-    # Reset counters each year to return annual counts directly;
-    # the 17 population states are carried forward without resetting.
-    y0 <- c(x, setNames(numeric(length(events)), events))
-    # out <- deSolve::ode45(
-    #   y = y0, times = c(0, 1), parms = NULL,
-    #   func = function(t, y, parms) {
-    #     z <- rates17(y[states], p, a, beta_B)
-    #     list(c(z$dx, z$event_rates))
-    #   },
-    #   rtol = rtol, atol = atol, maxsteps = 10000
-    # )
-    out <- deSolve::ode(
-      y = y0,
-      times = c(0, 1),
-      parms = NULL,
-      func = function(t, y, parms) {
-        z <- rates17(y[states], p, a, beta_B)
-        list(c(z$dx, z$event_rates))
-      },
-      method = "ode45",
-      rtol = rtol,
-      atol = atol,
-      maxsteps = 10000
-    )
-    if (nrow(out) != 2L || abs(out[2, "time"] - 1) > 1e-10 ||
-        any(!is.finite(out[2, -1]))) {
-      stop("Integration did not reach the end of year ", a$year)
+    f <- make_flows(a)
+    from <- f$from
+    to <- f$to
+    transfers <- which(!is.na(to))
+    hbv <- which(f$kind == "HBV")
+    hdv <- which(f$kind == "HDV")
+    tracked <- which(!is.na(f$event))
+    ev <- setNames(numeric(length(events)), events)
+    protected <- p[["eps_V"]] * a$birth_dose
+
+    for (j in seq_len(n_steps)) {
+      N <- sum(x)
+      Na <- sum(x[adult_idx])
+
+      lambda_B <- if (N > 0) {
+        beta_B * (
+          x[["A_c"]] + x[["A_a"]] +
+          p[["eta_C"]] * (x[["C_c"]] + x[["C_a"]]) +
+          p[["eta_T"]] * (x[["T_c"]] + x[["T_a"]]) +
+          p[["eta_D"]] * (x[["D_c"]] + x[["D_a"]]) +
+          p[["eta_B"]] * x[["B_a"]]
+        ) / N
+      } else 0
+
+      lambda_D <- if (N > 0) {
+        p[["beta_D"]] * (x[["D_c"]] + x[["D_a"]]) / N
+      } else 0
+
+      m <- if (Na > 0) sum(x[maternal_idx] * maternal_q) / Na else 0
+
+      b <- setNames(numeric(length(states)), states)
+      b[c("S_c", "V_c", "A_c")] <- a$births * c(
+        (1 - protected) * (1 - m),
+        protected,
+        (1 - protected) * m
+      )
+
+      rate <- f$rate
+      rate[hbv] <- rate[hbv] * lambda_B
+      rate[hdv] <- rate[hdv] * lambda_D
+
+      M <- matrix(0, length(states), length(states))
+      for (q in seq_along(rate)) {
+        src <- from[q]
+        M[src, src] <- M[src, src] - rate[q]
+      }
+      for (q in transfers) {
+        M[to[q], from[q]] <- M[to[q], from[q]] + rate[q]
+      }
+
+      x_new <- tryCatch(
+        setNames(as.numeric(solve(I17 - h * M, x + h * b)), states),
+        error = function(err) {
+          stop("Implicit solve failed in year ", a$year, ", step ", j,
+               ": ", conditionMessage(err), call. = FALSE)
+        }
+      )
+      if (any(!is.finite(x_new)) || any(x_new < -10 * atol)) {
+        stop("Invalid state in year ", a$year, ", step ", j, call. = FALSE)
+      }
+
+      # Count flows with the same frozen rates and new state as the solve.
+      for (q in tracked) {
+        event <- f$event[q]
+        ev[[event]] <- ev[[event]] + h * rate[q] * x_new[from[q]]
+      }
+      ev[["HBV_perinatal"]] <- ev[["HBV_perinatal"]] + h * b[["A_c"]]
+      x <- x_new
     }
-    x <- out[2, states]
-    ev <- out[2, events]
-    # Reject appreciable negatives; tolerate only roundoff/solver-scale noise.
-    if (any(c(x, ev) < -10 * atol)) {
-      stop("Negative state or event count in year ", a$year,
-           "; tighten solver tolerances or inspect parameters.")
+
+    if (any(!is.finite(ev)) || any(ev < -10 * atol)) {
+      stop("Invalid event count in year ", a$year, call. = FALSE)
     }
     x[x < 0] <- 0
     ev[ev < 0] <- 0
@@ -248,8 +359,13 @@ simulate17 <- function(x0, p, inputs, beta_B, rtol = 1e-8, atol = 1e-7) {
     lapply(annual[setdiff(names(annual), "Year")], cumsum),
     check.names = FALSE
   )
-  list(annual = annual, cumulative = cumulative,
-       boundary = do.call(rbind, boundary), final_state = x)
+
+  list(
+    annual = annual,
+    cumulative = cumulative,
+    boundary = do.call(rbind, boundary),
+    final_state = x
+  )
 }
 
 fit_beta_B <- function(d, inputs, p, x0, beta_bounds,
@@ -334,8 +450,9 @@ run_analysis <- function(dat, inputs, p, x0, beta_bounds,
 
   # Status-quo projection: repeat the last year's demographic and
   # intervention inputs. Replace columns here for alternate assumptions.
-  future <- inputs[rep(nrow(inputs), 10L), , drop = FALSE]
-  future$year <- max(dat$Year) + seq_len(10L)
+  forecast_n <- 10L
+  future <- inputs[rep(nrow(inputs), forecast_n), , drop = FALSE]
+  future$year <- max(dat$Year) + seq_len(forecast_n)
   forecast <- simulate17(fitted_full$final_state, p, future, fit_full$beta_B)
   forecast$annual$HBV_observation_scale <-
     ascertainment * forecast$annual[[hbv_target]]
@@ -351,19 +468,6 @@ run_analysis <- function(dat, inputs, p, x0, beta_bounds,
 
 
 ## Fit 
-
-```{r}
-fit <- res$fit_full  # Use res$fit_train to reproduce the training-fit plot.
-
-plot(
-  fit$profile, type = "b", log = "x",
-  xlab = expression(beta[B] ~ "(per year)"),
-  ylab = "Mean squared log error"
-)
-abline(v = fit$beta_B, col = "red", lty = 2)
-
-fit$beta_B
-```
 
 
 ```{r}
@@ -770,6 +874,19 @@ ggsave("figure1.pdf", plot = fig1, width = 8, height = 8, units = "in")
 ggsave("figure2.pdf", plot = fig2, width = 8, height = 8, units = "in")
 ```
 
+
+```{r}
+fit <- res$fit_full  # Use res$fit_train to reproduce the training-fit plot.
+
+plot(
+  fit$profile, type = "b", log = "x",
+  xlab = expression(beta[B] ~ "(per year)"),
+  ylab = "Mean squared log error"
+)
+abline(v = fit$beta_B, col = "red", lty = 2)
+
+fit$beta_B
+```
 
 ```{r}
 set.seed(20261208)

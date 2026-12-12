@@ -1,0 +1,940 @@
+---
+title: "HBV-HDV Modeling"
+output: pdf_document
+date: "2026-12-08"
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(readxl)
+library(deSolve)
+library(patchwork)
+library(lhs)
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Initialization 
+
+```{r}
+dat <- read_excel("data/annual_data.xlsx")
+
+states <- c(
+  "S_c", "V_c", "A_c", "C_c", "T_c", "D_c", "R_c", "F_c",
+  "S_a", "V_a", "A_a", "C_a", "T_a", "B_a", "D_a", "R_a", "F_a"
+)
+child <- grep("_c$", states, value = TRUE)
+adult <- grep("_a$", states, value = TRUE)
+infected_adult <- c("A_a", "C_a", "T_a", "D_a", "B_a")
+
+events <- c(
+  "HBV_horizontal_c", "HBV_horizontal_a", "HBV_perinatal",
+  "HBV_chronic_c", "HBV_chronic_a",
+  "HDV_superinfection_c", "HDV_superinfection_a",
+  "conventional_starts_c", "conventional_starts_a",
+  "bepi_starts", "bepi_cures",
+  "HBV_excess_deaths_c", "HBV_excess_deaths_a",
+  "coinfected_excess_deaths_c", "coinfected_excess_deaths_a"
+)
+
+required_p <- c(
+  "beta_D", "eta_C", "eta_T", "eta_D", "eta_B",
+  "sigma_C", "sigma_T", "sigma_B",
+  "eps_V", "gamma_c", "gamma_a", "p_c", "p_a", "tau_c", "tau_a",
+  "omega", "xi", "kappa_B", "q_B", "mu",
+  "delta_A", "delta_C", "delta_T", "delta_D", "delta_B",
+  paste0("qperi_", c("A", "C", "T", "D", "B"))
+)
+
+check_p <- function(p) {
+  if (!is.numeric(p) || anyDuplicated(names(p))) {
+    stop("p must be a named numeric vector with unique names.")
+  }
+  missing <- setdiff(required_p, names(p))
+  if (length(missing)) stop("Missing parameters: ", paste(missing, collapse = ", "))
+  if (any(!is.finite(p)) || any(p < 0)) {
+    stop("All fixed parameters must be finite and nonnegative.")
+  }
+  prob <- c("eps_V", "p_c", "p_a", "q_B", grep("^qperi_", required_p, value = TRUE))
+  if (any(p[prob] > 1)) stop("Probability parameters must lie in [0, 1].")
+  invisible(p)
+}
+
+# Supply all 15 nonsusceptible counts. Susceptible counts are the residuals.
+# Counts refer to the START of 2016, not diagnoses accumulated during 2016.
+make_x0 <- function(nonsusceptible, first_row = dat[1, ]) {
+  needed <- setdiff(states, c("S_c", "S_a"))
+  if (!is.numeric(nonsusceptible) ||
+      anyDuplicated(names(nonsusceptible)) ||
+      !setequal(names(nonsusceptible), needed) ||
+      any(!is.finite(nonsusceptible)) || any(nonsusceptible < 0)) {
+    stop("Supply finite nonnegative counts for: ", paste(needed, collapse = ", "))
+  }
+  x <- setNames(numeric(length(states)), states)
+  x[needed] <- nonsusceptible[needed]
+  x["S_c"] <- first_row$N_children - sum(x[setdiff(child, "S_c")])
+  x["S_a"] <- first_row$N_adults   - sum(x[setdiff(adult, "S_a")])
+  if (any(x < 0)) stop("Initial counts exceed a population total.")
+  x
+}
+
+make_inputs <- function(d, birth_dose, nu_c, nu_a, e = 0, u = 0) {
+  expand <- function(v) {
+    if (!is.numeric(v) || !length(v) || !length(v) %in% c(1L, nrow(d))) {
+      stop("Each input must be numeric, with one value or one per year.")
+    }
+    rep_len(v, nrow(d))
+  }
+  z <- data.frame(
+    year = d$Year, births = d$Live_Births, alpha = d$Alpha,
+    birth_dose = expand(birth_dose), nu_c = expand(nu_c),
+    nu_a = expand(nu_a), e = expand(e), u = expand(u)
+  )
+  if (any(!is.finite(as.matrix(z))) || any(as.matrix(z) < 0) ||
+      any(z$birth_dose > 1) || any(z$e > 1) ||
+      any(diff(z$year) != 1L)) {
+    stop("Invalid inputs: check rates, probabilities, and consecutive years.")
+  }
+  z
+}
+
+# One source for the state derivatives, event counters, and diagnostics.
+rates17 <- function(x, p, a, beta_B) {
+  x <- as.list(x)
+  p <- as.list(p)
+  N  <- sum(unlist(x[states]))
+  Na <- sum(unlist(x[adult]))
+
+  lambda_B <- if (N > 0) beta_B * (
+    x$A_c + x$A_a +
+      p$eta_C * (x$C_c + x$C_a) +
+      p$eta_T * (x$T_c + x$T_a) +
+      p$eta_D * (x$D_c + x$D_a) + p$eta_B * x$B_a
+  ) / N else 0
+  lambda_D <- if (N > 0) p$beta_D * (x$D_c + x$D_a) / N else 0
+
+  maternal_q <- unlist(p[paste0("qperi_", c("A", "C", "T", "D", "B"))])
+  m <- if (Na > 0) {
+    sum(unlist(x[infected_adult]) * maternal_q) / Na
+  } else 0
+
+  protected <- p$eps_V * a$birth_dose
+  Pi_A <- a$births * (1 - protected) * m
+  Pi_V <- a$births * protected
+  Pi_S <- a$births * (1 - protected) * (1 - m)
+
+  dx <- setNames(numeric(length(states)), states)
+  f  <- setNames(numeric(length(events)), events)
+  dx[c("S_c", "V_c", "A_c")] <- c(Pi_S, Pi_V, Pi_A)
+  f["HBV_perinatal"] <- Pi_A
+
+  move <- function(from, to, rate) {
+    flow <- rate * x[[from]]
+    dx[from] <<- dx[from] - flow
+    dx[to]   <<- dx[to] + flow
+    flow
+  }
+
+  for (i in c("c", "a")) {
+    id <- function(s) paste(s, i, sep = "_")
+    gamma <- p[[id("gamma")]]
+    prob_chronic <- p[[id("p")]]
+
+    f[id("HBV_horizontal")] <- move(id("S"), id("A"), lambda_B)
+    move(id("S"), id("V"), p$eps_V * a[[id("nu")]])
+    f[id("HBV_chronic")] <- move(id("A"), id("C"), prob_chronic * gamma)
+    move(id("A"), id("R"), (1 - prob_chronic) * gamma)
+    f[id("conventional_starts")] <- move(id("C"), id("T"), p[[id("tau")]])
+    move(id("F"), id("C"), p$omega)
+    h_C <- move(id("C"), id("D"), p$sigma_C * lambda_D)
+    h_T <- move(id("T"), id("D"), p$sigma_T * lambda_D)
+    f[id("HDV_superinfection")] <- h_C + h_T
+    move(id("D"), id("T"), p$xi)
+
+    f[id("HBV_excess_deaths")] <-
+      p$delta_A * x[[id("A")]] +
+      p$delta_C * x[[id("C")]] +
+      p$delta_T * x[[id("T")]]
+    f[id("coinfected_excess_deaths")] <- p$delta_D * x[[id("D")]]
+  }
+
+  f["bepi_starts"] <- move("T_a", "B_a", a$e * a$u)
+  f["bepi_cures"] <- move("B_a", "F_a", p$q_B * p$kappa_B)
+  move("B_a", "T_a", (1 - p$q_B) * p$kappa_B)
+  f["HDV_superinfection_a"] <- f["HDV_superinfection_a"] +
+    move("B_a", "D_a", p$sigma_B * lambda_D)
+  f["HBV_excess_deaths_a"] <- f["HBV_excess_deaths_a"] + p$delta_B * x$B_a
+
+  for (s in child) move(s, sub("_c$", "_a", s), a$alpha)
+
+  d <- setNames(rep(p$mu, length(states)), states)
+  for (s in c("A", "C", "T", "D", "B")) {
+    idx <- startsWith(states, paste0(s, "_"))
+    d[idx] <- d[idx] + p[[paste0("delta_", s)]]
+  }
+  dx <- dx - d * unlist(x[states])
+
+  list(
+    dx = dx, event_rates = f,
+    diagnostics = c(N = N, N_a = Na, lambda_B = lambda_B,
+                    lambda_D = lambda_D, m = m)
+  )
+}
+
+simulate17 <- function(x0, p, inputs, beta_B, rtol = 1e-8, atol = 1e-7) {
+  x <- x0[states]
+  if (any(!is.finite(x)) || any(x < 0)) stop("Invalid initial state.")
+  annual <- boundary <- vector("list", nrow(inputs))
+
+  for (k in seq_len(nrow(inputs))) {
+    a <- as.list(inputs[k, ])
+    # Reset counters each year to return annual counts directly;
+    # the 17 population states are carried forward without resetting.
+    y0 <- c(x, setNames(numeric(length(events)), events))
+    # out <- deSolve::ode45(
+    #   y = y0, times = c(0, 1), parms = NULL,
+    #   func = function(t, y, parms) {
+    #     z <- rates17(y[states], p, a, beta_B)
+    #     list(c(z$dx, z$event_rates))
+    #   },
+    #   rtol = rtol, atol = atol, maxsteps = 10000
+    # )
+    out <- deSolve::ode(
+      y = y0,
+      times = c(0, 1),
+      parms = NULL,
+      func = function(t, y, parms) {
+        z <- rates17(y[states], p, a, beta_B)
+        list(c(z$dx, z$event_rates))
+      },
+      method = "ode45",
+      rtol = rtol,
+      atol = atol,
+      maxsteps = 10000
+    )
+    if (nrow(out) != 2L || abs(out[2, "time"] - 1) > 1e-10 ||
+        any(!is.finite(out[2, -1]))) {
+      stop("Integration did not reach the end of year ", a$year)
+    }
+    x <- out[2, states]
+    ev <- out[2, events]
+    # Reject appreciable negatives; tolerate only roundoff/solver-scale noise.
+    if (any(c(x, ev) < -10 * atol)) {
+      stop("Negative state or event count in year ", a$year,
+           "; tighten solver tolerances or inspect parameters.")
+    }
+    x[x < 0] <- 0
+    ev[ev < 0] <- 0
+
+    annual[[k]] <- as.data.frame(as.list(c(Year = a$year, ev)))
+    z <- rates17(x, p, a, beta_B)
+    boundary[[k]] <- as.data.frame(
+      as.list(c(Year_end = a$year, x, z$diagnostics))
+    )
+  }
+
+  annual <- do.call(rbind, annual)
+  annual$HBV_horizontal <- annual$HBV_horizontal_c + annual$HBV_horizontal_a
+  annual$HBV_total <- annual$HBV_horizontal + annual$HBV_perinatal
+  annual$HBV_chronic <- annual$HBV_chronic_c + annual$HBV_chronic_a
+  annual$HDV_superinfection <-
+    annual$HDV_superinfection_c + annual$HDV_superinfection_a
+  annual$HBV_excess_deaths <-
+    annual$HBV_excess_deaths_c + annual$HBV_excess_deaths_a
+  annual$coinfected_excess_deaths <-
+    annual$coinfected_excess_deaths_c + annual$coinfected_excess_deaths_a
+
+  cumulative <- data.frame(
+    Year = annual$Year,
+    lapply(annual[setdiff(names(annual), "Year")], cumsum),
+    check.names = FALSE
+  )
+  list(annual = annual, cumulative = cumulative,
+       boundary = do.call(rbind, boundary), final_state = x)
+}
+
+fit_beta_B <- function(d, inputs, p, x0, beta_bounds,
+                       hbv_target = c("HBV_horizontal", "HBV_total"),
+                       ascertainment = 1) {
+  check_p(p)
+  target <- match.arg(hbv_target)
+  stopifnot(
+    identical(as.integer(d$Year), as.integer(inputs$year)),
+    all(is.finite(d$All_Age_Acute_HBV)),
+    all(d$All_Age_Acute_HBV > 0),
+    length(beta_bounds) == 2L, all(is.finite(beta_bounds)),
+    beta_bounds[1] > 0, beta_bounds[2] > beta_bounds[1],
+    length(ascertainment) == 1L, is.finite(ascertainment),
+    ascertainment > 0, ascertainment <= 1
+  )
+
+  objective <- function(log_beta) {
+    sim <- simulate17(x0, p, inputs, exp(log_beta))
+    pred <- ascertainment * sim$annual[[target]]
+    mean((log(pmax(pred, 1e-12)) - log(d$All_Age_Acute_HBV))^2)
+  }
+
+  # Scan the interval before local refinement; inspect this profile for
+  # weak identification, multiple minima, or a boundary estimate.
+  grid <- seq(log(beta_bounds[1]), log(beta_bounds[2]), length.out = 31)
+  scores <- vapply(grid, objective, numeric(1))
+  j <- which.min(scores)
+  opt <- optimize(objective, c(grid[max(1, j - 1)],
+                               grid[min(length(grid), j + 1)]))
+  candidates <- c(grid[j], opt$minimum)
+  log_beta <- candidates[which.min(vapply(candidates, objective, numeric(1)))]
+
+  list(
+    beta_B = exp(log_beta),
+    objective = objective(log_beta),
+    profile = data.frame(beta_B = exp(grid), mean_sq_log_error = scores),
+    hbv_target = target,
+    ascertainment = ascertainment
+  )
+}
+
+score_predictions <- function(observed, predicted) {
+  c(MAE = mean(abs(predicted - observed)),
+    RMSE = sqrt(mean((predicted - observed)^2)),
+    mean_error = mean(predicted - observed))
+}
+
+run_analysis <- function(dat, inputs, p, x0, beta_bounds,
+                         hbv_target = "HBV_horizontal", ascertainment = 1) {
+  stopifnot(identical(as.integer(dat$Year), as.integer(inputs$year)))
+  stopifnot(nrow(dat) > 3L)
+  train <- seq_len(nrow(dat) - 3L)
+  test <- setdiff(seq_len(nrow(dat)), train)
+
+  fit_train <- fit_beta_B(
+    dat[train, ], inputs[train, ], p, x0,
+    beta_bounds, hbv_target, ascertainment
+  )
+
+  # No holdout outcomes enter this simulation. It uses observed annual
+  # inputs in the holdout, so this is a conditional hindcast.
+  hindcast <- simulate17(x0, p, inputs, fit_train$beta_B)
+  pred <- ascertainment * hindcast$annual[[hbv_target]]
+  comparison <- data.frame(
+    Year = dat$Year,
+    period = ifelse(seq_len(nrow(dat)) %in% train, "Training", "Holdout"),
+    observed = dat$All_Age_Acute_HBV,
+    predicted = pred,
+    flat_baseline = rep(dat$All_Age_Acute_HBV[max(train)], nrow(dat))
+  )
+  holdout_scores <- rbind(
+    model17 = score_predictions(comparison$observed[test], pred[test]),
+    flat = score_predictions(comparison$observed[test],
+                             comparison$flat_baseline[test])
+  )
+
+  fit_full <- fit_beta_B(
+    dat, inputs, p, x0, beta_bounds, hbv_target, ascertainment
+  )
+  fitted_full <- simulate17(x0, p, inputs, fit_full$beta_B)
+
+  # Status-quo projection: repeat the last year's demographic and
+  # intervention inputs. Replace columns here for alternate assumptions.
+  forecast_n <- 10L
+  future <- inputs[rep(nrow(inputs), forecast_n), , drop = FALSE]
+  future$year <- max(dat$Year) + seq_len(forecast_n)
+  forecast <- simulate17(fitted_full$final_state, p, future, fit_full$beta_B)
+  forecast$annual$HBV_observation_scale <-
+    ascertainment * forecast$annual[[hbv_target]]
+
+  list(
+    fit_train = fit_train, comparison = comparison,
+    holdout_scores = holdout_scores, hindcast = hindcast,
+    fit_full = fit_full, fitted_full = fitted_full,
+    forecast = forecast, future_inputs = future
+  )
+}
+```
+
+
+## Fit 
+
+
+```{r}
+# Fixed-parameter CSV columns: parameter,value
+# Use names in required_p, including externally calibrated beta_D.
+pt <- read.csv(file.path("data", "fixed_parameters.csv"))
+p <- setNames(pt$value, pt$parameter)
+check_p(p)
+
+# Initial-state CSV columns: state,count
+# Include every state except S_c and S_a; make_x0 computes those.
+ic <- read.csv(file.path("data", "initial_state_2016.csv"))
+x0 <- make_x0(setNames(ic$count, ic$state))
+
+# Annual-input CSV columns: Year,birth_dose,nu_c,nu_a
+# birth_dose is a fraction; nu_c and nu_a are rates per year.
+vax <- read.csv(file.path("data", "annual_vaccination_inputs.csv"))
+stopifnot(!anyDuplicated(vax$Year))
+vax <- vax[match(dat$Year, vax$Year), , drop = FALSE]
+stopifnot(!anyNA(vax$Year))
+
+inputs <- make_inputs(
+  dat,
+  birth_dose = vax[["birth_dose"]],
+  nu_c = vax[["nu_c"]],
+  nu_a = vax[["nu_a"]],
+  e = 0,
+  u = 0
+)
+
+# Search bounds for beta_B, in yr^-1.
+lower_bound <- 0.01
+upper_bound <- 1
+beta_bounds <- c(lower_bound, upper_bound)
+
+res <- run_analysis(
+  dat, inputs, p, x0, beta_bounds,
+  hbv_target = "HBV_horizontal",
+  ascertainment = 1  # Only if the data already estimate target infections.
+)
+
+
+# Run after res <- run_analysis(...).
+future_inputs <- res$future_inputs
+x_start <- res$fitted_full$final_state
+beta_hat <- res$fit_full$beta_B
+
+first_year <- 2016L
+last_historical_year <- 2023L
+forecast_boundary <- 2023.5
+cumulative_start <- 2023L
+
+required_inputs <- c(
+  "year", "births", "alpha", "birth_dose", "nu_c", "nu_a", "e", "u"
+)
+missing_inputs <- setdiff(required_inputs, names(future_inputs))
+if (length(missing_inputs)) {
+  stop("Missing forecast inputs: ", paste(missing_inputs, collapse = ", "))
+}
+
+historical <- as_tibble(res$fitted_full$annual)
+stopifnot(
+  nrow(future_inputs) > 0L,
+  min(historical$Year) == first_year,
+  max(historical$Year) == last_historical_year,
+  min(future_inputs$year) == last_historical_year + 1L
+)
+
+# Resolve output names across versions that differ only by underscores.
+model_name <- function(wanted, available) {
+  if (wanted %in% available) return(wanted)
+
+  key <- function(x) gsub("_", "", x, fixed = TRUE)
+  hits <- available[key(available) == key(wanted)]
+  if (length(hits) != 1L) {
+    stop("Could not uniquely resolve model output: ", wanted, call. = FALSE)
+  }
+  hits[[1L]]
+}
+
+vax_drop <- c(
+  "Status quo" = 0,
+  "−10 percentage points" = 0.10,
+  "−25 percentage points" = 0.25
+)
+
+eu_values <- c(
+  "No bepirovirsen" = 0,
+  "e × u = 0.10 / year" = 0.10,
+  "e × u = 0.30 / year" = 0.30
+)
+
+run_scenarios <- function(values, modify_inputs) {
+  imap_dfr(values, function(value, label) {
+    scenario_inputs <- modify_inputs(future_inputs, value)
+    sim <- simulate17(x_start, p, scenario_inputs, beta_hat)
+    mutate(sim$annual, scenario = label)
+  }) |>
+    mutate(scenario = factor(scenario, levels = names(values)))
+}
+
+vax_annual <- run_scenarios(vax_drop, function(a, drop) {
+  ramp <- pmin(seq_len(nrow(a)) / 5, 1)
+  a[["birth_dose"]] <- pmax(0, a[["birth_dose"]] - drop * ramp)
+  a
+})
+
+bepi_annual <- run_scenarios(eu_values, function(a, eu) {
+  a[["e"]] <- 1
+  a[["u"]] <- eu
+  a
+})
+
+forecast_years <- 2024:2033
+
+summarize_10yr <- function(d, analysis, comparator) {
+  outcomes <- c(
+    "HBV excess deaths" = "HBV_excess_deaths",
+    "Coinfection excess deaths" = "coinfected_excess_deaths"
+  )
+
+  # Include cirrhosis only if a revised model actually outputs both counters.
+  cirrhosis_cols <- c(
+    "HBV incident cirrhosis" = "HBV_incident_cirrhosis",
+    "Coinfection incident cirrhosis" = "coinfected_incident_cirrhosis"
+  )
+  if (all(unname(cirrhosis_cols) %in% names(d))) {
+    outcomes <- c(outcomes, cirrhosis_cols)
+  }
+
+  cols <- vapply(
+    unname(outcomes), model_name, character(1), available = names(d), USE.NAMES = F
+  )
+
+  d <- d |>
+    filter(Year %in% forecast_years) |>
+    mutate(scenario = as.character(scenario))
+
+  stopifnot(
+    nrow(d) > 0L,
+    comparator %in% d$scenario,
+    all(vapply(
+      split(d$Year, d$scenario),
+      function(y) identical(sort(as.integer(y)), forecast_years),
+      logical(1)
+    )),
+    all(vapply(d[cols], function(x) all(is.finite(x)), logical(1)))
+  )
+
+  totals <- d |>
+    select(Year, scenario, all_of(cols)) |>
+    pivot_longer(all_of(cols), names_to = "outcome", values_to = "count") |>
+    group_by(scenario, outcome) |>
+    summarise(total_2024_2033 = sum(count), .groups = "drop")
+
+  reference <- totals |>
+    filter(scenario == comparator) |>
+    select(outcome, comparator_total = total_2024_2033)
+
+  totals |>
+    left_join(reference, by = "outcome") |>
+    mutate(
+      analysis = analysis,
+      outcome = names(outcomes)[match(outcome, cols)],
+      difference = total_2024_2033 - comparator_total,
+      .before = 1
+    ) |>
+    select(analysis, scenario, outcome, total_2024_2033,
+           comparator_total, difference)
+}
+
+results_10yr <- bind_rows(
+  summarize_10yr(vax_annual, "Birth-dose vaccination", "Status quo"),
+  summarize_10yr(bepi_annual, "Bepirovirsen", "No bepirovirsen")
+)
+
+print(results_10yr, n = Inf)
+write_csv(results_10yr, "scenario_totals_2024_2033.csv")
+
+# Match the red HBV points to the target and scale used in the fit.
+hbv_target <- res$fit_full$hbv_target
+ascertainment <- res$fit_full$ascertainment
+stopifnot(
+  length(hbv_target) == 1L,
+  length(ascertainment) == 1L,
+  is.finite(ascertainment)
+)
+
+hbv_target_label <- if (gsub("_", "", hbv_target) == "HBVhorizontal") {
+  "Horizontal HBV infections per year"
+} else {
+  "New HBV infections per year"
+}
+if (ascertainment != 1) {
+  hbv_target_label <- paste0(hbv_target_label, "\n(ascertainment-adjusted)")
+}
+
+hbv_observed <- res$comparison |>
+  dplyr::transmute(Year = .data$Year, value = .data$observed) |>
+  dplyr::filter(is.finite(.data$value))
+
+series <- function(d, outcome, multiplier = 1) {
+  col <- model_name(outcome, names(d))
+  mutate(d, value = .data[[col]] * multiplier)
+}
+
+last_forecast_year <- max(future_inputs$year)
+
+plot_series <- function(
+    forecast, outcome, metric_label,
+    show_history = FALSE, cumulative = FALSE,
+    observed = NULL, multiplier = 1,
+    heading = NULL, show_year_labels = FALSE
+) {
+  hist <- series(historical, outcome, multiplier) |>
+    select(Year, value) |>
+    arrange(Year)
+
+  pred <- series(forecast, outcome, multiplier) |>
+    select(Year, scenario, value)
+
+  if (cumulative) {
+    hist <- hist |>
+      filter(Year >= cumulative_start) |>
+      mutate(value = cumsum(value))
+
+    pred <- pred |>
+      group_by(scenario) |>
+      arrange(Year, .by_group = TRUE) |>
+      mutate(value = sum(hist$value) + cumsum(value)) |>
+      ungroup()
+  }
+
+  # Give each forecast line the same fitted endpoint as its anchor.
+  # The historical trajectory itself is drawn only once, in black.
+  if (show_history || cumulative) {
+    anchors <- pred |>
+      distinct(scenario) |>
+      mutate(Year = last_historical_year, value = tail(hist$value, 1L))
+
+    pred <- bind_rows(anchors, pred) |>
+      arrange(scenario, Year)
+  }
+
+  x_start_plot <- if (show_history) {
+    first_year
+  } else if (cumulative) {
+    cumulative_start
+  } else {
+    min(future_inputs$year)
+  }
+
+  q <- ggplot()
+
+  if (show_history) {
+    q <- q + geom_vline(
+      xintercept = forecast_boundary,
+      linetype = "dashed", colour = "grey45", linewidth = 0.45
+    )
+  }
+
+  q <- q +
+    geom_line(
+      data = pred,
+      aes(Year, value, colour = scenario, linetype = scenario),
+      linewidth = 0.8
+    )
+
+  if (show_history) {
+    q <- q + geom_line(
+      data = hist, aes(Year, value),
+      colour = "black", linewidth = 0.7
+    )
+  }
+
+  if (cumulative) {
+    q <- q + geom_point(
+      data = slice_tail(hist, n = 1L), aes(Year, value),
+      colour = "black", size = 1.4
+    )
+  }
+
+  if (!is.null(observed)) {
+    q <- q + geom_point(
+      data = observed, aes(Year, value),
+      colour = "#C62828", size = 1.7
+    )
+  }
+
+  q <- q +
+    scale_colour_brewer(palette = "Dark2", name = NULL, drop = FALSE) +
+    scale_linetype_discrete(name = NULL, drop = FALSE) +
+    scale_x_continuous(
+      breaks = function(limits) {
+        seq.int(x_start_plot, last_forecast_year, by = 2L)
+      },
+      limits = c(x_start_plot, last_forecast_year)
+    ) +
+    scale_y_continuous(labels = scales::label_comma()) +
+    labs(
+      title = heading,
+      subtitle = metric_label,
+      x = if (show_year_labels) "Year" else NULL,
+      y = NULL
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(face = "bold", size = 12),
+      plot.subtitle = element_text(size = 9)
+    )
+
+  if (!show_year_labels) {
+    q <- q + theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+  }
+
+  q
+}
+
+make_figure <- function(forecast, show_history = FALSE) {
+  hbv_cases <- if (show_history) hbv_target else "HBV_total"
+  hbv_cases_label <- if (show_history) {
+    hbv_target_label
+  } else {
+    "New HBV infections per year"
+  }
+
+  
+    # Show observed and fitted HBV history in the first panel of both figures.
+  hbv_incidence <- plot_series(
+    forecast,
+    outcome = hbv_target,
+    metric_label = hbv_target_label,
+    show_history = TRUE,
+    observed = hbv_observed,
+    multiplier = ascertainment,
+    heading = "a) HBV",
+    show_year_labels = !show_history
+  )
+  # hbv_incidence <- plot_series(
+  #   forecast, hbv_cases, hbv_cases_label,
+  #   show_history = show_history,
+  #   observed = if (show_history) hbv_observed else NULL,
+  #   multiplier = if (show_history) ascertainment else 1,
+  #   heading = "a) HBV"
+  # )
+
+  hdv_incidence <- plot_series(
+    forecast, "HDV_superinfection", "New HDV superinfections per year",
+    show_history = show_history,
+    heading = "b) HDV"
+  )
+
+  hbv_deaths <- plot_series(
+    forecast, "HBV_excess_deaths", "HBV excess deaths per year",
+    show_history = show_history
+  )
+
+  hdv_deaths <- plot_series(
+    forecast, "coinfected_excess_deaths", "Coinfection excess deaths per year",
+    show_history = show_history
+  )
+
+  hbv_cumulative <- plot_series(
+    forecast, "HBV_excess_deaths", "Cumulative HBV excess deaths since 2023",
+    show_history = show_history, cumulative = TRUE, show_year_labels = TRUE
+  )
+
+  hdv_cumulative <- plot_series(
+    forecast, "coinfected_excess_deaths",
+    "Cumulative coinfection excess deaths since 2023",
+    show_history = show_history, cumulative = TRUE, show_year_labels = TRUE
+  )
+
+  fig <- wrap_plots(
+    hbv_incidence, hdv_incidence,
+    hbv_deaths, hdv_deaths,
+    hbv_cumulative, hdv_cumulative,
+    ncol = 2, byrow = TRUE, guides = "collect"
+  )
+
+  if (show_history) {
+    fig <- fig + plot_annotation(
+      caption = ""
+      # caption = paste(
+      #   "Red points: observed acute HBV data.",
+      #   "Black lines: fitted history.",
+      #   "Dashed line: forecast boundary.",
+      #   "Cumulative totals begin in 2023; pre-2023 values are not plotted."
+      # )
+    )
+  }
+
+  fig & theme(legend.position = "bottom")
+}
+
+fig1 <- make_figure(vax_annual, show_history = TRUE)
+fig2 <- make_figure(bepi_annual, show_history = FALSE)
+
+fig1
+fig2
+
+ggsave("figure1.pdf", plot = fig1, width = 8, height = 8, units = "in")
+ggsave("figure2.pdf", plot = fig2, width = 8, height = 8, units = "in")
+```
+
+
+```{r}
+fit <- res$fit_full  # Use res$fit_train to reproduce the training-fit plot.
+
+plot(
+  fit$profile, type = "b", log = "x",
+  xlab = expression(beta[B] ~ "(per year)"),
+  ylab = "Mean squared log error"
+)
+abline(v = fit$beta_B, col = "red", lty = 2)
+
+fit$beta_B
+```
+
+```{r}
+set.seed(20261208)
+n_lhs <- 512L
+
+nominal <- c(p[required_p], beta_B = unname(beta_hat))
+prob_names <- c(
+  "eps_V", "p_c", "p_a", "q_B",
+  grep("^qperi_", names(nominal), value = TRUE)
+)
+
+# Exploratory upper bounds (yr^-1), not literature estimates.
+zero_upper <- c(omega = 0.10, xi = 0.10, delta_A = 0.02)
+
+stopifnot(
+  !anyDuplicated(names(nominal)),
+  all(is.finite(nominal)),
+  all(nominal >= 0),
+  all(nominal[prob_names] > 0 & nominal[prob_names] < 1),
+  n_lhs > length(nominal) + 2L,
+  identical(as.integer(future_inputs$year), 2024:2033)
+)
+
+zero_rates <- setdiff(names(nominal)[nominal == 0], prob_names)
+if (!all(zero_rates %in% names(zero_upper))) {
+  stop("Specify a positive upper bound for: ",
+       paste(setdiff(zero_rates, names(zero_upper)), collapse = ", "))
+}
+stopifnot(all(is.finite(zero_upper)), all(zero_upper > 0))
+
+U <- lhs::randomLHS(n_lhs, length(nominal))
+colnames(U) <- names(nominal)
+draws <- U
+
+for (nm in names(nominal)) {
+  z <- U[, nm]
+  v <- nominal[[nm]]
+  draws[, nm] <- if (nm %in% prob_names) {
+    plogis(qlogis(v) + (2 * z - 1) * log(10))
+  } else if (v == 0) {
+    z * zero_upper[[nm]]
+  } else {
+    v * exp((2 * z - 1) * log(10))
+  }
+}
+
+arm_rates <- c(no_bepi = 0, bepi_010 = 0.10, bepi_030 = 0.30)
+arm_inputs <- lapply(arm_rates, function(rate) {
+  a <- future_inputs
+  a[["e"]] <- 1
+  a[["u"]] <- rate
+  a
+})
+
+deaths <- matrix(
+  NA_real_, nrow = n_lhs, ncol = length(arm_rates),
+  dimnames = list(NULL, names(arm_rates))
+)
+
+for (i in seq_len(n_lhs)) {
+  p_i <- p
+  p_i[required_p] <- draws[i, required_p]
+  beta_i <- draws[i, "beta_B"]
+
+  for (arm in names(arm_rates)) {
+    deaths[i, arm] <- tryCatch({
+      sim <- simulate17(x_start, p_i, arm_inputs[[arm]], beta_i)
+      annual_deaths <- sim$annual[["HBV_excess_deaths"]]
+      if (length(annual_deaths) != nrow(future_inputs) ||
+          any(!is.finite(annual_deaths))) {
+        stop("Missing or non-finite annual HBV_excess_deaths.")
+      }
+      sum(annual_deaths)
+    }, error = function(err) {
+      stop(sprintf("LHS draw %d, arm %s: %s",
+                   i, arm, conditionMessage(err)), call. = FALSE)
+    })
+  }
+}
+
+averted <- cbind(
+  bepi_010 = deaths[, "no_bepi"] - deaths[, "bepi_010"],
+  bepi_030 = deaths[, "no_bepi"] - deaths[, "bepi_030"]
+)
+
+# PRCC = correlation of residuals after separately adjusting the
+# ranked input and ranked outcome for all other ranked inputs.
+rank_input <- apply(draws, 2, rank, ties.method = "average")
+rank_output <- apply(averted, 2, rank, ties.method = "average")
+
+if (any(apply(averted, 2, function(y) length(unique(y)) < 2L))) {
+  stop("At least one contrast is constant; its PRCC is undefined.")
+}
+
+prcc <- matrix(
+  NA_real_, nrow = ncol(draws), ncol = ncol(averted),
+  dimnames = list(colnames(draws), colnames(averted))
+)
+
+for (j in seq_len(ncol(rank_input))) {
+  adjustment <- cbind(1, rank_input[, -j, drop = FALSE])
+  fit_qr <- qr(adjustment)
+  if (fit_qr$rank < ncol(adjustment)) {
+    stop("Rank-deficient adjustment for ", colnames(rank_input)[j])
+  }
+  r_input <- qr.resid(fit_qr, rank_input[, j])
+  r_output <- qr.resid(fit_qr, rank_output)
+  if (sd(r_input) < sqrt(.Machine$double.eps) ||
+      any(apply(r_output, 2, sd) < sqrt(.Machine$double.eps))) {
+    stop("PRCC undefined after adjustment for ", colnames(rank_input)[j])
+  }
+  prcc[j, ] <- drop(cor(r_input, r_output))
+}
+
+# Same parameter order in both panels; largest |PRCC| at top
+# based on the 0.30/year contrast.
+param_order <- names(sort(abs(prcc[, "bepi_030"])))
+plot_dat <- as.data.frame(as.table(prcc), stringsAsFactors = FALSE)
+names(plot_dat) <- c("parameter", "arm", "prcc")
+plot_dat$parameter <- factor(plot_dat$parameter, levels = param_order)
+plot_dat$arm <- factor(
+  plot_dat$arm,
+  levels = c("bepi_010", "bepi_030"),
+  labels = c("e × u = 0.10 / year", "e × u = 0.30 / year")
+)
+
+q <- apply(averted, 2, quantile, probs = c(0.05, 0.50, 0.95))
+caption <- sprintf(
+  paste0(
+    "%d Latin hypercube draws. Positive values indicate more deaths averted.\n",
+    "Deaths averted, median [5th, 95th percentile]: ",
+    "0.10/year: %.1f [%.1f, %.1f]; 0.30/year: %.1f [%.1f, %.1f]."
+  ),
+  n_lhs,
+  q[2, "bepi_010"], q[1, "bepi_010"], q[3, "bepi_010"],
+  q[2, "bepi_030"], q[1, "bepi_030"], q[3, "bepi_030"]
+)
+
+fig2_prcc <- ggplot(plot_dat, aes(x = prcc, y = parameter)) +
+  geom_col(width = 0.72, fill = "#2878B5", orientation = "y") +
+  geom_vline(xintercept = 0, linewidth = 0.4, colour = "grey35") +
+  facet_wrap(~arm, nrow = 1) +
+  scale_x_continuous(
+    limits = c(-1, 1),
+    breaks = seq(-1, 1, by = 0.5)
+  ) +
+  labs(
+    # title = "Sensitivity of cumulative HBV excess deaths averted",
+    # subtitle = "2024–2033; each bepirovirsen scenario versus no treatment",
+    x = "Partial rank correlation coefficient",
+    y = NULL,
+    # caption = caption
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_line(colour = "grey94"),
+    plot.caption = element_text(hjust = 0),
+    strip.background = element_rect(fill = "grey96"),
+    axis.text.y = element_text(colour = "black")
+  )
+
+print(fig2_prcc)
+print(caption)
+ggsave("figure2_prcc.pdf", fig2_prcc, width = 5, height = 10, units = "in")
+```
+
